@@ -676,6 +676,10 @@ function loadContent(){
   }catch(e){ return JSON.parse(JSON.stringify(DEFAULT_CONTENT)); }
 }
 let content = loadContent();
+const FORM_COMERCIO = 'https://traversomarcelo-wq.github.io/nexo-entrada/?r=%2Fcomercio';
+const FORM_OFERTA = 'https://traversomarcelo-wq.github.io/nexo-entrada/?r=%2Foferta-comercio';
+content.contact = content.contact || {}; content.contact.formUrl = FORM_COMERCIO;
+content.ofertas = content.ofertas || {}; content.ofertas.formUrl = FORM_OFERTA;
 let currentFilter = 'todos';
 let currentSearch = '';
 
@@ -711,48 +715,12 @@ function parseOfertaDate(str){
 function escHtml(t){ return String(t == null ? '' : t).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 
 async function loadOfertas(){
-  ofertasList = [];
-  const url = content.ofertas && content.ofertas.url;
-  if(url){
-    try{
-      const res = await fetch(url);
-      let rows = parseCSV(await res.text());
-      while(rows.length && rows[0].every(c => !c || !c.trim())) rows = rows.slice(1);
-      if(rows.length >= 2){
-        const headers = rows[0].map(h => h.trim().toLowerCase());
-        const idx = k => headers.findIndex(h => h.startsWith(k));
-        const iCom = idx('comercio') >= 0 ? idx('comercio') : idx('nombre');
-        const iTit = idx('título') >= 0 ? idx('título') : idx('titulo');
-        const iCuit = idx('cuit');
-        const iDesc = idx('texto') >= 0 ? idx('texto') : idx('descripci');
-        const iFoto = idx('foto') >= 0 ? idx('foto') : idx('imagen');
-        const iHasta = idx('válida') >= 0 ? idx('válida') : idx('valida');
-        const iWa = idx('whatsapp');
-        // La oferta se publica cuando la columna "Estado" (columna K) dice OK
-        const iPub = idx('estado') >= 0 ? idx('estado') : 10;
-        const now = new Date();
-        ofertasList = rows.slice(1).filter(r => {
-          const v = (r[iPub] || '').trim().toLowerCase();
-          if(v !== 'ok') return false;
-          const d = iHasta >= 0 ? parseOfertaDate(r[iHasta]) : null;
-          return !d || d >= now; // sin fecha = no vence; con fecha vencida = se oculta
-        }).map(r => {
-          const m = iFoto >= 0 && r[iFoto] ? r[iFoto].match(/[-\w]{25,}/) : null;
-          const cuit = iCuit >= 0 ? (r[iCuit] || '').replace(/\D/g,'') : '';
-          const biz = cuit ? sheetBusinesses.find(b => b.cuit && b.cuit === cuit) : null;
-          const bizWa = biz ? ((biz.links || []).find(l => l.label === 'WhatsApp') || {}).url : '';
-          return {
-            comercio: iCom >= 0 && r[iCom] ? r[iCom] : (biz ? biz.nombre : ''),
-            titulo: iTit >= 0 ? r[iTit] : '',
-            desc: iDesc >= 0 ? r[iDesc] : '',
-            foto: m ? `https://lh3.googleusercontent.com/d/${m[0]}=w1000` : '',
-            hasta: iHasta >= 0 ? r[iHasta] : '',
-            wa: iWa >= 0 && r[iWa] ? (r[iWa] || '').replace(/\D/g,'') : (bizWa ? bizWa.replace(/\D/g,'') : '')
-          };
-        }).reverse(); // las más nuevas primero
-      }
-    }catch(e){ ofertasList = []; }
-  }
+  const d = pdiDatos || pdiCacheLeer() || {ofertas:[]};
+  const now = new Date();
+  ofertasList = (d.ofertas || []).map(o => ({
+    comercio: o.comercio || '', titulo: o.titulo || '', desc: o.desc || '',
+    foto: pdiUrl(o.foto), hasta: o.hasta || '', wa: o.wa || ''
+  })).filter(o => { const f = parseOfertaDate(o.hasta); return !f || f >= now; });
   renderOfertas();
 }
 
@@ -906,73 +874,47 @@ async function geocodeRemaining(list){
 
 let sheetBusinesses = [];
 async function loadSheetBusinesses(){
-  const url = content.sheet && content.sheet.url;
-  if(!url){ sheetBusinesses = []; return; }
+  // Los comercios y rubros ahora vienen de NEXO (API publica). Se muestra primero lo guardado en el
+  // celular y despues se actualiza; si el servidor esta "dormido" puede tardar hasta ~1 minuto.
+  const cached = pdiCacheLeer();
+  if(cached){ pdiAplicarComercios(cached); pdiFetch().then(d => { if(d){ pdiAplicarComercios(d); updateDirectory(); loadOfertas(); } }); return; }
+  const d = await pdiFetch();
+  pdiAplicarComercios(d || {rubros:[], comercios:[], ofertas:[]});
+}
+
+
+/* ===== Datos desde NEXO (reemplazan a las hojas de Google) ===== */
+const PDI_API = 'https://nexo-servidor-qxqg.onrender.com';
+const PDI_CACHE = 'pdiNexoCache_v1';
+let pdiDatos = null;
+function pdiUrl(u){ return !u ? '' : (/^https?:/.test(u) ? u : PDI_API + u); }
+function pdiCacheLeer(){ try{ return JSON.parse(localStorage.getItem(PDI_CACHE) || 'null'); }catch(e){ return null; } }
+async function pdiFetch(){
   try{
-    const res = await fetch(url);
-    const text = await res.text();
-    let rows = parseCSV(text);
-    // Skip leading blank/junk rows so the real header row is found even if
-    // the sheet has an empty first line or a title row above the headers.
-    while(rows.length && rows[0].every(cell => !cell || !cell.trim())){
-      rows = rows.slice(1);
-    }
-    if(rows.length < 2){ sheetBusinesses = []; return; }
-    const headers = rows[0].map(h => h.trim().toLowerCase());
-    const idx = keyword => headers.findIndex(h => h.startsWith(keyword));
-    const iNombre = idx('nombre del comercio');
-    const iRubro = idx('rubro comercial');
-    const iDesc = idx('descripci');
-    const iDireccion = idx('direcci');
-    const iWhatsapp = idx('whatsapp');
-    const iInstagram = idx('instagram');
-    const iFacebook = idx('facebook');
-    const iTiktok = idx('tiktok');
-    const iWeb = idx('sitio web');
-    const iEmail = idx('email');
-    const iPublicado = idx('publicado');
-    const iLogo = idx('logo');
-    const iCuit = idx('cuit');
-    const REV_RUBRO = {};
-    Object.entries(RUBRO_LABELS).forEach(([slug, label]) => { REV_RUBRO[label.toLowerCase()] = slug; });
-
-    function driveImageUrl(link){
-      if(!link) return '';
-      const m = link.match(/[-\w]{25,}/);
-      return m ? `https://lh3.googleusercontent.com/d/${m[0]}=w1000` : '';
-    }
-
-    sheetBusinesses = rows.slice(1).filter(r => {
-      const val = (iPublicado >= 0 ? (r[iPublicado] || '') : '').trim().toLowerCase();
-      return val === 'publicado' || val === 'true' || val === 'si' || val === 'sí';
-    }).map(r => {
-      const rubroLabelRaw = (iRubro >= 0 ? r[iRubro] : '' || '').trim();
-      const rubroSlug = REV_RUBRO[rubroLabelRaw.toLowerCase()] || 'servicios';
-      const links = [];
-      if(iWhatsapp >= 0 && r[iWhatsapp]) links.push({label:'WhatsApp', url:`https://wa.me/${r[iWhatsapp].replace(/\D/g,'')}`});
-      if(iInstagram >= 0 && r[iInstagram]) links.push({label:'Instagram', url: r[iInstagram].startsWith('http') ? r[iInstagram] : `https://instagram.com/${r[iInstagram].replace('@','')}`});
-      if(iFacebook >= 0 && r[iFacebook]) links.push({label:'Facebook', url: r[iFacebook].startsWith('http') ? r[iFacebook] : `https://facebook.com/${r[iFacebook]}`});
-      if(iTiktok >= 0 && r[iTiktok]) links.push({label:'TikTok', url: r[iTiktok].startsWith('http') ? r[iTiktok] : `https://tiktok.com/@${r[iTiktok].replace('@','')}`});
-      if(iWeb >= 0 && r[iWeb]) links.push({label:'Web', url: r[iWeb].startsWith('http') ? r[iWeb] : `https://${r[iWeb]}`});
-      if(iEmail >= 0 && r[iEmail]) links.push({label:'Mail', url:`mailto:${r[iEmail]}`});
-      return {
-        nombre: iNombre >= 0 ? r[iNombre] : 'Comercio sin nombre',
-        rubro: rubroSlug,
-        rubroLabel: RUBRO_LABELS[rubroSlug] || rubroLabelRaw || 'Otro',
-        desc: iDesc >= 0 ? r[iDesc] : '',
-        direccion: iDireccion >= 0 ? r[iDireccion] : '',
-        image: iLogo >= 0 ? driveImageUrl(r[iLogo]) : '',
-        cuit: iCuit >= 0 ? (r[iCuit] || '').replace(/\D/g,'') : '',
-        lat: null,
-        lng: null,
-        links: links
-      };
-    });
-    applyCachedCoords(sheetBusinesses);
-    geocodeRemaining(sheetBusinesses); // fire-and-forget: updates pins as each address resolves
-  } catch(e){
-    sheetBusinesses = [];
+    const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 70000);
+    const res = await fetch(PDI_API + '/api/pdi/data', {signal: ctl.signal}); clearTimeout(t);
+    const d = await res.json();
+    if(!d || !d.ok) return null;
+    pdiDatos = d;
+    try{ localStorage.setItem(PDI_CACHE, JSON.stringify(d)); }catch(e){}
+    return d;
+  }catch(e){ return null; }
+}
+function pdiAplicarComercios(d){
+  pdiDatos = pdiDatos || d;
+  if(d.rubros && d.rubros.length){
+    content.rubros = d.rubros;
+    rebuildRubroMaps(); renderFilters(); renderLegend();
   }
+  sheetBusinesses = (d.comercios || []).map(c => ({
+    nombre: c.nombre, rubro: c.rubro, rubroLabel: c.rubroLabel || RUBRO_LABELS[c.rubro] || 'Otro',
+    desc: c.desc || '', direccion: c.direccion || '', image: pdiUrl(c.image),
+    cuit: (c.cuit || '').replace(/\D/g,''),
+    lat: c.lat != null && c.lat !== '' ? Number(c.lat) : null, lng: c.lng != null && c.lng !== '' ? Number(c.lng) : null,
+    links: c.links || []
+  }));
+  applyCachedCoords(sheetBusinesses);
+  geocodeRemaining(sheetBusinesses); // si NEXO no pudo ubicar la direccion, se ubica aca como antes
 }
 
 let lastFilteredBusinesses = [];
